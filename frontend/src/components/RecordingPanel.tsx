@@ -1,6 +1,6 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useEEGStore } from '../store/eeg';
-import { Recording } from '../types';
+import { Recording, RecordingFrame } from '../types';
 
 const CHANNEL_NAMES: Record<string, string> = {
   Fp1: '左前额', Fp2: '右前额', F3: '左额', F4: '右额',
@@ -21,6 +21,71 @@ const formatTime = (ms: number): string => {
     hour: '2-digit',
     minute: '2-digit',
   });
+};
+
+interface StateSegment {
+  status: 'focused' | 'relaxed' | 'fatigued' | 'neutral';
+  statusLabel: string;
+  statusColor: string;
+  startTime: number;
+  endTime: number;
+  duration: number;
+  frames: RecordingFrame[];
+  avgFocus: number;
+  avgRelaxation: number;
+  avgFatigue: number;
+  isAbnormal: boolean;
+}
+
+const STATUS_ICONS: Record<string, string> = {
+  focused: '🎯',
+  relaxed: '🍃',
+  fatigued: '😴',
+  neutral: '🧘',
+};
+
+const aggregateStateSegments = (frames: RecordingFrame[]): StateSegment[] => {
+  if (frames.length === 0) return [];
+  const segments: StateSegment[] = [];
+  let currentStatus = frames[0].brainState.status;
+  let segmentFrames: RecordingFrame[] = [frames[0]];
+  let segmentStart = frames[0].relativeTime;
+
+  const flushSegment = () => {
+    const focusSum = segmentFrames.reduce((s, f) => s + f.brainState.focus, 0);
+    const relaxSum = segmentFrames.reduce((s, f) => s + f.brainState.relaxation, 0);
+    const fatigueSum = segmentFrames.reduce((s, f) => s + f.brainState.fatigue, 0);
+    const n = segmentFrames.length;
+    const lastFrame = segmentFrames[n - 1];
+    const isAbnormal = currentStatus === 'fatigued';
+    segments.push({
+      status: currentStatus,
+      statusLabel: lastFrame.brainState.statusLabel,
+      statusColor: lastFrame.brainState.statusColor,
+      startTime: segmentStart,
+      endTime: lastFrame.relativeTime + (lastFrame.eeg?.duration || 3),
+      duration: (lastFrame.relativeTime + (lastFrame.eeg?.duration || 3)) - segmentStart,
+      frames: [...segmentFrames],
+      avgFocus: focusSum / n,
+      avgRelaxation: relaxSum / n,
+      avgFatigue: fatigueSum / n,
+      isAbnormal,
+    });
+  };
+
+  for (let i = 1; i < frames.length; i++) {
+    const frame = frames[i];
+    if (frame.brainState.status !== currentStatus) {
+      flushSegment();
+      currentStatus = frame.brainState.status;
+      segmentFrames = [frame];
+      segmentStart = frame.relativeTime;
+    } else {
+      segmentFrames.push(frame);
+    }
+  }
+  flushSegment();
+  return segments;
 };
 
 export const RecordingPanel: React.FC = () => {
@@ -88,6 +153,27 @@ export const RecordingPanel: React.FC = () => {
       if (playbackTimerRef.current) clearInterval(playbackTimerRef.current);
     };
   }, [playbackState.isPlaying, activeRecording]);
+
+  const stateSegments = useMemo(() => {
+    if (!activeRecording) return [];
+    return aggregateStateSegments(activeRecording.frames);
+  }, [activeRecording]);
+
+  const abnormalSegments = useMemo(() => {
+    return stateSegments.filter(s => s.isAbnormal || s.status !== 'neutral');
+  }, [stateSegments]);
+
+  const handleJumpToSegment = (segment: StateSegment) => {
+    if (!activeRecording) return;
+    setPlaybackTime(Math.min(segment.startTime, activeRecording.duration));
+    if (!playbackState.isPlaying) {
+      setPlaybackPlaying(true);
+    }
+  };
+
+  const isCurrentTimeInSegment = (segment: StateSegment): boolean => {
+    return playbackState.currentTime >= segment.startTime && playbackState.currentTime < segment.endTime;
+  };
 
   const handleStartRecording = () => {
     startRecording();
@@ -280,21 +366,60 @@ export const RecordingPanel: React.FC = () => {
               <div
                 onClick={handleProgressClick}
                 style={{
-                  height: '8px',
-                  background: '#90caf9',
-                  borderRadius: '4px',
+                  height: '12px',
+                  background: '#e3f2fd',
+                  borderRadius: '6px',
                   cursor: 'pointer',
                   position: 'relative',
                   overflow: 'hidden',
+                  display: 'flex',
                 }}
               >
+                {stateSegments.map((seg, idx) => {
+                  const startPct = (seg.startTime / activeRecording.duration) * 100;
+                  const widthPct = ((seg.endTime - seg.startTime) / activeRecording.duration) * 100;
+                  return (
+                    <div
+                      key={idx}
+                      title={`${seg.statusLabel} ${formatDuration(seg.startTime)} - ${formatDuration(seg.endTime)}`}
+                      style={{
+                        height: '100%',
+                        width: `${widthPct}%`,
+                        background: seg.statusColor,
+                        opacity: seg.isAbnormal ? 0.85 : 0.55,
+                        borderLeft: idx > 0 ? '1px solid rgba(255,255,255,0.6)' : 'none',
+                        transition: 'opacity 0.2s',
+                      }}
+                      onMouseEnter={(e) => (e.currentTarget.style.opacity = '1')}
+                      onMouseLeave={(e) => (e.currentTarget.style.opacity = seg.isAbnormal ? '0.85' : '0.55')}
+                    />
+                  );
+                })}
                 <div
                   style={{
+                    position: 'absolute',
+                    left: 0,
+                    top: 0,
                     height: '100%',
-                    background: '#1565c0',
+                    background: 'rgba(0,0,0,0.25)',
                     width: `${(playbackState.currentTime / activeRecording.duration) * 100}%`,
-                    borderRadius: '4px',
+                    borderRadius: '6px',
                     transition: 'width 0.1s linear',
+                    pointerEvents: 'none',
+                  }}
+                />
+                <div
+                  style={{
+                    position: 'absolute',
+                    left: `${(playbackState.currentTime / activeRecording.duration) * 100}%`,
+                    top: '-2px',
+                    width: '3px',
+                    height: '16px',
+                    background: '#0d47a1',
+                    borderRadius: '2px',
+                    transform: 'translateX(-50%)',
+                    boxShadow: '0 0 4px rgba(13,71,161,0.6)',
+                    pointerEvents: 'none',
                   }}
                 />
               </div>
@@ -328,6 +453,7 @@ export const RecordingPanel: React.FC = () => {
               padding: '8px',
               background: 'rgba(255,255,255,0.5)',
               borderRadius: '6px',
+              marginBottom: '12px',
             }}>
               <span style={{ fontSize: '11px', color: '#1976d2' }}>专注: {playbackState.currentFrame.brainState.focus.toFixed(0)}</span>
               <span style={{ fontSize: '11px', color: '#388e3c' }}>放松: {playbackState.currentFrame.brainState.relaxation.toFixed(0)}</span>
@@ -336,6 +462,186 @@ export const RecordingPanel: React.FC = () => {
               <span style={{ fontSize: '11px', color: '#1565c0' }}>α: {playbackState.currentFrame.bands.alpha.toFixed(2)}</span>
               <span style={{ fontSize: '11px', color: '#e53935' }}>β: {playbackState.currentFrame.bands.beta.toFixed(2)}</span>
               <span style={{ fontSize: '11px', color: '#2e7d32' }}>θ: {playbackState.currentFrame.bands.theta.toFixed(2)}</span>
+            </div>
+          )}
+
+          {stateSegments.length > 0 && (
+            <div style={{
+              padding: '10px',
+              background: 'rgba(255,255,255,0.6)',
+              borderRadius: '8px',
+              border: '1px solid rgba(144, 202, 249, 0.5)',
+            }}>
+              <div style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                marginBottom: '8px',
+              }}>
+                <div style={{
+                  fontSize: '12px',
+                  fontWeight: 600,
+                  color: '#0d47a1',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                }}>
+                  <span>📍</span>
+                  状态片段定位
+                  <span style={{
+                    fontSize: '10px',
+                    padding: '2px 6px',
+                    background: '#fff',
+                    borderRadius: '10px',
+                    color: '#666',
+                    fontWeight: 400,
+                  }}>
+                    共 {stateSegments.length} 段
+                  </span>
+                </div>
+                {abnormalSegments.length > 0 && (
+                  <span style={{
+                    fontSize: '10px',
+                    padding: '2px 8px',
+                    background: '#ffebee',
+                    color: '#d32f2f',
+                    borderRadius: '10px',
+                    fontWeight: 500,
+                  }}>
+                    ⚠ 异常 {abnormalSegments.filter(s => s.isAbnormal).length} 段
+                  </span>
+                )}
+              </div>
+
+              <div style={{
+                maxHeight: '180px',
+                overflowY: 'auto',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '6px',
+              }}>
+                {stateSegments.map((seg, idx) => {
+                  const isActive = isCurrentTimeInSegment(seg);
+                  return (
+                    <div
+                      key={idx}
+                      onClick={() => handleJumpToSegment(seg)}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '10px',
+                        padding: '8px 10px',
+                        borderRadius: '6px',
+                        cursor: 'pointer',
+                        background: isActive
+                          ? `${seg.statusColor}20`
+                          : seg.isAbnormal
+                          ? '#fff5f5'
+                          : '#fff',
+                        border: isActive
+                          ? `2px solid ${seg.statusColor}`
+                          : `1px solid ${seg.isAbnormal ? '#ffcdd2' : '#e0e0e0'}`,
+                        transition: 'all 0.2s ease',
+                        position: 'relative',
+                      }}
+                      onMouseEnter={(e) => {
+                        e.currentTarget.style.transform = 'translateX(2px)';
+                        e.currentTarget.style.boxShadow = '0 2px 6px rgba(0,0,0,0.08)';
+                      }}
+                      onMouseLeave={(e) => {
+                        e.currentTarget.style.transform = 'translateX(0)';
+                        e.currentTarget.style.boxShadow = 'none';
+                      }}
+                    >
+                      <div style={{
+                        width: '32px',
+                        height: '32px',
+                        borderRadius: '8px',
+                        background: `${seg.statusColor}15`,
+                        border: `1.5px solid ${seg.statusColor}`,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        fontSize: '16px',
+                        flexShrink: 0,
+                      }}>
+                        {STATUS_ICONS[seg.status] || '🧘'}
+                      </div>
+
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '6px',
+                          marginBottom: '2px',
+                        }}>
+                          <span style={{
+                            fontSize: '12px',
+                            fontWeight: 600,
+                            color: seg.statusColor,
+                          }}>
+                            {seg.statusLabel}
+                          </span>
+                          {seg.isAbnormal && (
+                            <span style={{
+                              fontSize: '9px',
+                              padding: '1px 5px',
+                              background: '#d32f2f',
+                              color: '#fff',
+                              borderRadius: '8px',
+                              fontWeight: 500,
+                            }}>
+                              异常
+                            </span>
+                          )}
+                          {isActive && (
+                            <span style={{
+                              fontSize: '9px',
+                              padding: '1px 5px',
+                              background: '#1565c0',
+                              color: '#fff',
+                              borderRadius: '8px',
+                              fontWeight: 500,
+                            }}>
+                              当前
+                            </span>
+                          )}
+                        </div>
+                        <div style={{
+                          fontSize: '10px',
+                          color: '#888',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '8px',
+                        }}>
+                          <span>⏱ {formatDuration(seg.startTime)} - {formatDuration(seg.endTime)}</span>
+                          <span style={{ color: '#bbb' }}>·</span>
+                          <span>{seg.duration.toFixed(1)}s</span>
+                        </div>
+                        <div style={{
+                          display: 'flex',
+                          gap: '10px',
+                          marginTop: '3px',
+                          fontSize: '10px',
+                          color: '#666',
+                        }}>
+                          <span style={{ color: '#1976d2' }}>🎯{seg.avgFocus.toFixed(0)}</span>
+                          <span style={{ color: '#388e3c' }}>🍃{seg.avgRelaxation.toFixed(0)}</span>
+                          <span style={{ color: '#d32f2f' }}>😴{seg.avgFatigue.toFixed(0)}</span>
+                        </div>
+                      </div>
+
+                      <div style={{
+                        fontSize: '16px',
+                        color: isActive ? seg.statusColor : '#bbb',
+                        flexShrink: 0,
+                      }}>
+                        {isActive ? '●' : '▶'}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
         </div>
